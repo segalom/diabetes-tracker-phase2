@@ -2,6 +2,28 @@ import 'dotenv/config';
 import express from 'express';
 import pg from 'pg';
 import { validateAnalyticsRange } from './analyticsValidation.js';
+import {
+ validateMedication,
+ validateMedicationFilters,
+ validateMedicationId,
+} from './medicationValidation.js';
+import {
+ buildActivitySummary,
+ validateActivity,
+ validateActivityFilters,
+ validateActivityId,
+} from './activityValidation.js';
+import {
+ validateBloodPressureMeasurement,
+ validateMeasurementFilters,
+ validateMeasurementId,
+ validateWeightMeasurement,
+} from './measurementValidation.js';
+import {
+ validateLifestyleEntry,
+ validateLifestyleFilters,
+ validateLifestyleId,
+} from './lifestyleValidation.js';
 const app=express();
 const pool=new pg.Pool({host:process.env.DB_HOST||'127.0.0.1',port:Number(process.env.DB_PORT||5432),database:process.env.DB_NAME||'diabetes_tracker',user:process.env.DB_USER||'postgres',password:process.env.DB_PASSWORD,connectionTimeoutMillis:5000});
 pool.on('error', e=>console.error('Database pool:',e.message));
@@ -10,6 +32,11 @@ const glucose=['breakfast_before','breakfast_after','lunch_before','lunch_after'
 const units=['g','kg','ml','litre','cup','tbsp','tsp','slice','piece','portion'];
 const meals=['breakfast','lunch','dinner'];
 const insulinCategories=['basal','bolus','correction','other'];
+const medicationColumns='id,medication_name,medication_category,dosage_amount::text AS dosage_amount,dosage_unit,administration_datetime,administration_route,notes,created_at,updated_at';
+const activityColumns="id,to_char(entry_date,'YYYY-MM-DD') AS entry_date,activity_type,to_char(start_time,'HH24:MI') AS start_time,duration_minutes,intensity,notes,created_at";
+const weightColumns="id,to_char(measurement_date,'YYYY-MM-DD') AS measurement_date,to_char(measurement_time,'HH24:MI') AS measurement_time,weight_kg::text AS weight_kg,notes,created_at";
+const bloodPressureColumns="id,to_char(measurement_date,'YYYY-MM-DD') AS measurement_date,to_char(measurement_time,'HH24:MI') AS measurement_time,systolic,diastolic,pulse,notes,created_at";
+const lifestyleColumns="id,to_char(entry_date,'YYYY-MM-DD') AS entry_date,sleep_hours::text AS sleep_hours,stress_level,illness_notes,general_notes,created_at,updated_at";
 function dateOK(s){return typeof s==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(s)&&!Number.isNaN(Date.parse(s))&&new Date(s+'T00:00:00Z').toISOString().slice(0,10)===s;}
 function timeOK(s){return typeof s==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(s);}
 function validate(body){
@@ -25,6 +52,255 @@ function validate(body){
  return out;
 }
 app.get('/api/health',async(_req,res)=>{try{await pool.query('SELECT 1');res.json({status:'ok',database:'connected'});}catch{res.status(503).json({error:'Database unavailable'});}});
+app.get('/api/medications',async(req,res)=>{
+ const filters=validateMedicationFilters(req.query);
+ if(!filters.valid)return res.status(400).json({error:filters.error});
+ const conditions=[];const values=[];
+ if(filters.startAt){values.push(filters.startAt);conditions.push(`administration_datetime >= $${values.length}::timestamptz`);}
+ if(filters.endBefore){values.push(filters.endBefore);conditions.push(`administration_datetime < $${values.length}::timestamptz`);}
+ if(filters.medicationName){values.push(`%${filters.medicationName}%`);conditions.push(`medication_name ILIKE $${values.length}`);}
+ const where=conditions.length?`WHERE ${conditions.join(' AND ')}`:'';
+ try{
+  const {rows}=await pool.query(`SELECT ${medicationColumns} FROM medication_record ${where} ORDER BY administration_datetime DESC,id DESC`,values);
+  res.json({records:rows,count:rows.length});
+ }catch(e){console.error('Medication list query failed:',e.message);res.status(503).json({error:'Unable to load medication history. Check database connection and apply the Phase 5.1 migration.'});}
+});
+app.get('/api/medications/:id',async(req,res)=>{
+ if(!validateMedicationId(req.params.id))return res.status(400).json({error:'Invalid medication record ID.'});
+ try{
+  const {rows}=await pool.query(`SELECT ${medicationColumns} FROM medication_record WHERE id=$1`,[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Medication record not found.'});
+  res.json({record:rows[0]});
+ }catch(e){console.error('Medication lookup failed:',e.message);res.status(503).json({error:'Unable to load medication record. Check database connection and migration.'});}
+});
+app.post('/api/medications',async(req,res)=>{
+ const result=validateMedication(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const m=result.medication;
+ try{
+  const {rows}=await pool.query(`INSERT INTO medication_record (medication_name,medication_category,dosage_amount,dosage_unit,administration_datetime,administration_route,notes) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING ${medicationColumns}`,[m.medication_name,m.medication_category,m.dosage_amount,m.dosage_unit,m.administration_datetime,m.administration_route,m.notes]);
+  res.status(201).json({record:rows[0]});
+ }catch(e){console.error('Medication creation failed:',e.message);res.status(503).json({error:'Unable to save medication record. Check database connection and apply the Phase 5.1 migration.'});}
+});
+app.put('/api/medications/:id',async(req,res)=>{
+ if(!validateMedicationId(req.params.id))return res.status(400).json({error:'Invalid medication record ID.'});
+ const result=validateMedication(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const m=result.medication;
+ try{
+  const {rows}=await pool.query(`UPDATE medication_record SET medication_name=$1,medication_category=$2,dosage_amount=$3,dosage_unit=$4,administration_datetime=$5,administration_route=$6,notes=$7,updated_at=NOW() WHERE id=$8 RETURNING ${medicationColumns}`,[m.medication_name,m.medication_category,m.dosage_amount,m.dosage_unit,m.administration_datetime,m.administration_route,m.notes,req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Medication record not found.'});
+  res.json({record:rows[0]});
+ }catch(e){console.error('Medication update failed:',e.message);res.status(503).json({error:'Unable to update medication record. Check database connection and migration.'});}
+});
+app.delete('/api/medications/:id',async(req,res)=>{
+ if(!validateMedicationId(req.params.id))return res.status(400).json({error:'Invalid medication record ID.'});
+ try{
+  const {rows}=await pool.query('DELETE FROM medication_record WHERE id=$1 RETURNING id',[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Medication record not found.'});
+  res.json({deleted:true,id:rows[0].id});
+ }catch(e){console.error('Medication deletion failed:',e.message);res.status(503).json({error:'Unable to delete medication record. Check database connection and migration.'});}
+});
+app.get('/api/activities',async(req,res)=>{
+ const filters=validateActivityFilters(req.query);
+ if(!filters.valid)return res.status(400).json({error:filters.error});
+ const conditions=[];const values=[];
+ if(filters.startDate){values.push(filters.startDate);conditions.push(`entry_date >= $${values.length}::date`);}
+ if(filters.endDate){values.push(filters.endDate);conditions.push(`entry_date <= $${values.length}::date`);}
+ const where=conditions.length?`WHERE ${conditions.join(' AND ')}`:'';
+ try{
+  const {rows}=await pool.query(`SELECT ${activityColumns} FROM physical_activity ${where} ORDER BY entry_date DESC,start_time DESC,id DESC`,values);
+  res.json({records:rows,count:rows.length,summary:buildActivitySummary(rows)});
+ }catch(e){console.error('Activity list query failed:',e.message);res.status(503).json({error:'Unable to load activity history. Check database connection and apply the Phase 5.1 migration.'});}
+});
+app.get('/api/activities/:id',async(req,res)=>{
+ if(!validateActivityId(req.params.id))return res.status(400).json({error:'Invalid activity record ID.'});
+ try{
+  const {rows}=await pool.query(`SELECT ${activityColumns} FROM physical_activity WHERE id=$1`,[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Activity record not found.'});
+  res.json({record:rows[0]});
+ }catch(e){console.error('Activity lookup failed:',e.message);res.status(503).json({error:'Unable to load activity record. Check database connection and migration.'});}
+});
+app.post('/api/activities',async(req,res)=>{
+ const result=validateActivity(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const a=result.activity;
+ try{
+  const {rows}=await pool.query(`INSERT INTO physical_activity (entry_date,activity_type,start_time,duration_minutes,intensity,notes) VALUES ($1,$2,$3,$4,$5,$6) RETURNING ${activityColumns}`,[a.entry_date,a.activity_type,a.start_time,a.duration_minutes,a.intensity,a.notes]);
+  res.status(201).json({record:rows[0]});
+ }catch(e){console.error('Activity creation failed:',e.message);res.status(503).json({error:'Unable to save activity record. Check database connection and apply the Phase 5.1 migration.'});}
+});
+app.put('/api/activities/:id',async(req,res)=>{
+ if(!validateActivityId(req.params.id))return res.status(400).json({error:'Invalid activity record ID.'});
+ const result=validateActivity(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const a=result.activity;
+ try{
+  const {rows}=await pool.query(`UPDATE physical_activity SET entry_date=$1,activity_type=$2,start_time=$3,duration_minutes=$4,intensity=$5,notes=$6 WHERE id=$7 RETURNING ${activityColumns}`,[a.entry_date,a.activity_type,a.start_time,a.duration_minutes,a.intensity,a.notes,req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Activity record not found.'});
+  res.json({record:rows[0]});
+ }catch(e){console.error('Activity update failed:',e.message);res.status(503).json({error:'Unable to update activity record. Check database connection and migration.'});}
+});
+app.delete('/api/activities/:id',async(req,res)=>{
+ if(!validateActivityId(req.params.id))return res.status(400).json({error:'Invalid activity record ID.'});
+ try{
+  const {rows}=await pool.query('DELETE FROM physical_activity WHERE id=$1 RETURNING id',[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Activity record not found.'});
+  res.json({deleted:true,id:rows[0].id});
+ }catch(e){console.error('Activity deletion failed:',e.message);res.status(503).json({error:'Unable to delete activity record. Check database connection and migration.'});}
+});
+app.get('/api/weights',async(req,res)=>{
+ const filters=validateMeasurementFilters(req.query);
+ if(!filters.valid)return res.status(400).json({error:filters.error});
+ const conditions=[];const values=[];
+ if(filters.startDate){values.push(filters.startDate);conditions.push(`measurement_date >= $${values.length}::date`);}
+ if(filters.endDate){values.push(filters.endDate);conditions.push(`measurement_date <= $${values.length}::date`);}
+ const where=conditions.length?`WHERE ${conditions.join(' AND ')}`:'';
+ try{
+  const {rows}=await pool.query(`SELECT ${weightColumns} FROM weight_measurement ${where} ORDER BY measurement_date DESC,measurement_time DESC,id DESC`,values);
+  res.json({measurements:rows,count:rows.length});
+ }catch(e){console.error('Weight list query failed:',e.message);res.status(503).json({error:'Unable to load weight history. Check database connection and apply the Phase 5.1 migration.'});}
+});
+app.get('/api/weights/:id',async(req,res)=>{
+ if(!validateMeasurementId(req.params.id))return res.status(400).json({error:'Invalid weight record ID.'});
+ try{
+  const {rows}=await pool.query(`SELECT ${weightColumns} FROM weight_measurement WHERE id=$1`,[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Weight record not found.'});
+  res.json({measurement:rows[0]});
+ }catch(e){console.error('Weight lookup failed:',e.message);res.status(503).json({error:'Unable to load weight record. Check database connection and migration.'});}
+});
+app.post('/api/weights',async(req,res)=>{
+ const result=validateWeightMeasurement(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const m=result.measurement;
+ try{
+  const {rows}=await pool.query(`INSERT INTO weight_measurement (measurement_date,measurement_time,weight_kg,notes) VALUES ($1,$2,$3,$4) RETURNING ${weightColumns}`,[m.measurement_date,m.measurement_time,m.weight_kg,m.notes]);
+  res.status(201).json({measurement:rows[0]});
+ }catch(e){console.error('Weight creation failed:',e.message);res.status(503).json({error:'Unable to save weight measurement. Check database connection and apply the Phase 5.1 migration.'});}
+});
+app.put('/api/weights/:id',async(req,res)=>{
+ if(!validateMeasurementId(req.params.id))return res.status(400).json({error:'Invalid weight record ID.'});
+ const result=validateWeightMeasurement(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const m=result.measurement;
+ try{
+  const {rows}=await pool.query(`UPDATE weight_measurement SET measurement_date=$1,measurement_time=$2,weight_kg=$3,notes=$4 WHERE id=$5 RETURNING ${weightColumns}`,[m.measurement_date,m.measurement_time,m.weight_kg,m.notes,req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Weight record not found.'});
+  res.json({measurement:rows[0]});
+ }catch(e){console.error('Weight update failed:',e.message);res.status(503).json({error:'Unable to update weight measurement. Check database connection and migration.'});}
+});
+app.delete('/api/weights/:id',async(req,res)=>{
+ if(!validateMeasurementId(req.params.id))return res.status(400).json({error:'Invalid weight record ID.'});
+ try{
+  const {rows}=await pool.query('DELETE FROM weight_measurement WHERE id=$1 RETURNING id',[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Weight record not found.'});
+  res.json({deleted:true,id:rows[0].id});
+ }catch(e){console.error('Weight deletion failed:',e.message);res.status(503).json({error:'Unable to delete weight record. Check database connection and migration.'});}
+});
+app.get('/api/blood-pressure',async(req,res)=>{
+ const filters=validateMeasurementFilters(req.query);
+ if(!filters.valid)return res.status(400).json({error:filters.error});
+ const conditions=[];const values=[];
+ if(filters.startDate){values.push(filters.startDate);conditions.push(`measurement_date >= $${values.length}::date`);}
+ if(filters.endDate){values.push(filters.endDate);conditions.push(`measurement_date <= $${values.length}::date`);}
+ const where=conditions.length?`WHERE ${conditions.join(' AND ')}`:'';
+ try{
+  const {rows}=await pool.query(`SELECT ${bloodPressureColumns} FROM blood_pressure_measurement ${where} ORDER BY measurement_date DESC,measurement_time DESC,id DESC`,values);
+  res.json({measurements:rows,count:rows.length});
+ }catch(e){console.error('Blood pressure list query failed:',e.message);res.status(503).json({error:'Unable to load blood pressure history. Check database connection and apply the Phase 5.1 migration.'});}
+});
+app.get('/api/blood-pressure/:id',async(req,res)=>{
+ if(!validateMeasurementId(req.params.id))return res.status(400).json({error:'Invalid blood pressure record ID.'});
+ try{
+  const {rows}=await pool.query(`SELECT ${bloodPressureColumns} FROM blood_pressure_measurement WHERE id=$1`,[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Blood pressure record not found.'});
+  res.json({measurement:rows[0]});
+ }catch(e){console.error('Blood pressure lookup failed:',e.message);res.status(503).json({error:'Unable to load blood pressure record. Check database connection and migration.'});}
+});
+app.post('/api/blood-pressure',async(req,res)=>{
+ const result=validateBloodPressureMeasurement(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const m=result.measurement;
+ try{
+  const {rows}=await pool.query(`INSERT INTO blood_pressure_measurement (measurement_date,measurement_time,systolic,diastolic,pulse,notes) VALUES ($1,$2,$3,$4,$5,$6) RETURNING ${bloodPressureColumns}`,[m.measurement_date,m.measurement_time,m.systolic,m.diastolic,m.pulse,m.notes]);
+  res.status(201).json({measurement:rows[0]});
+ }catch(e){console.error('Blood pressure creation failed:',e.message);res.status(503).json({error:'Unable to save blood pressure measurement. Check database connection and apply the Phase 5.1 migration.'});}
+});
+app.put('/api/blood-pressure/:id',async(req,res)=>{
+ if(!validateMeasurementId(req.params.id))return res.status(400).json({error:'Invalid blood pressure record ID.'});
+ const result=validateBloodPressureMeasurement(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const m=result.measurement;
+ try{
+  const {rows}=await pool.query(`UPDATE blood_pressure_measurement SET measurement_date=$1,measurement_time=$2,systolic=$3,diastolic=$4,pulse=$5,notes=$6 WHERE id=$7 RETURNING ${bloodPressureColumns}`,[m.measurement_date,m.measurement_time,m.systolic,m.diastolic,m.pulse,m.notes,req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Blood pressure record not found.'});
+  res.json({measurement:rows[0]});
+ }catch(e){console.error('Blood pressure update failed:',e.message);res.status(503).json({error:'Unable to update blood pressure measurement. Check database connection and migration.'});}
+});
+app.delete('/api/blood-pressure/:id',async(req,res)=>{
+ if(!validateMeasurementId(req.params.id))return res.status(400).json({error:'Invalid blood pressure record ID.'});
+ try{
+  const {rows}=await pool.query('DELETE FROM blood_pressure_measurement WHERE id=$1 RETURNING id',[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Blood pressure record not found.'});
+  res.json({deleted:true,id:rows[0].id});
+ }catch(e){console.error('Blood pressure deletion failed:',e.message);res.status(503).json({error:'Unable to delete blood pressure record. Check database connection and migration.'});}
+});
+app.get('/api/lifestyle',async(req,res)=>{
+ const filters=validateLifestyleFilters(req.query);
+ if(!filters.valid)return res.status(400).json({error:filters.error});
+ const conditions=[];const values=[];
+ if(filters.startDate){values.push(filters.startDate);conditions.push(`entry_date >= $${values.length}::date`);}
+ if(filters.endDate){values.push(filters.endDate);conditions.push(`entry_date <= $${values.length}::date`);}
+ const where=conditions.length?`WHERE ${conditions.join(' AND ')}`:'';
+ try{
+  const {rows}=await pool.query(`SELECT ${lifestyleColumns} FROM lifestyle_entry ${where} ORDER BY entry_date DESC,id DESC`,values);
+  res.json({entries:rows,count:rows.length});
+ }catch(e){console.error('Lifestyle list query failed:',e.message);res.status(503).json({error:'Unable to load lifestyle history. Check database connection and apply the Phase 5.1 migration.'});}
+});
+app.get('/api/lifestyle/:id',async(req,res)=>{
+ if(!validateLifestyleId(req.params.id))return res.status(400).json({error:'Invalid lifestyle entry ID.'});
+ try{
+  const {rows}=await pool.query(`SELECT ${lifestyleColumns} FROM lifestyle_entry WHERE id=$1`,[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Lifestyle entry not found.'});
+  res.json({entry:rows[0]});
+ }catch(e){console.error('Lifestyle lookup failed:',e.message);res.status(503).json({error:'Unable to load lifestyle entry. Check database connection and migration.'});}
+});
+app.post('/api/lifestyle',async(req,res)=>{
+ const result=validateLifestyleEntry(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const entry=result.entry;
+ try{
+  const {rows}=await pool.query(`INSERT INTO lifestyle_entry (entry_date,sleep_hours,stress_level,illness_notes,general_notes) VALUES ($1,$2,$3,$4,$5) RETURNING ${lifestyleColumns}`,[entry.entry_date,entry.sleep_hours,entry.stress_level,entry.illness_notes,entry.general_notes]);
+  res.status(201).json({entry:rows[0]});
+ }catch(e){
+  if(e.code==='23505')return res.status(409).json({error:'A lifestyle entry already exists for this date. Edit the existing entry instead.'});
+  console.error('Lifestyle creation failed:',e.message);
+  res.status(503).json({error:'Unable to save lifestyle entry. Check database connection and apply the Phase 5.1 migration.'});
+ }
+});
+app.put('/api/lifestyle/:id',async(req,res)=>{
+ if(!validateLifestyleId(req.params.id))return res.status(400).json({error:'Invalid lifestyle entry ID.'});
+ const result=validateLifestyleEntry(req.body);
+ if(!result.valid)return res.status(400).json({error:result.error});
+ const entry=result.entry;
+ try{
+  const {rows}=await pool.query(`UPDATE lifestyle_entry SET entry_date=$1,sleep_hours=$2,stress_level=$3,illness_notes=$4,general_notes=$5,updated_at=NOW() WHERE id=$6 RETURNING ${lifestyleColumns}`,[entry.entry_date,entry.sleep_hours,entry.stress_level,entry.illness_notes,entry.general_notes,req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Lifestyle entry not found.'});
+  res.json({entry:rows[0]});
+ }catch(e){
+  if(e.code==='23505')return res.status(409).json({error:'A lifestyle entry already exists for the selected date. Edit that entry instead.'});
+  console.error('Lifestyle update failed:',e.message);
+  res.status(503).json({error:'Unable to update lifestyle entry. Check database connection and migration.'});
+ }
+});
+app.delete('/api/lifestyle/:id',async(req,res)=>{
+ if(!validateLifestyleId(req.params.id))return res.status(400).json({error:'Invalid lifestyle entry ID.'});
+ try{
+  const {rows}=await pool.query('DELETE FROM lifestyle_entry WHERE id=$1 RETURNING id',[req.params.id]);
+  if(!rows.length)return res.status(404).json({error:'Lifestyle entry not found.'});
+  res.json({deleted:true,id:rows[0].id});
+ }catch(e){console.error('Lifestyle deletion failed:',e.message);res.status(503).json({error:'Unable to delete lifestyle entry. Check database connection and migration.'});}
+});
 app.get('/api/logs',async(_req,res)=>{
  try{const {rows}=await pool.query(`SELECT d.id,to_char(d.entry_date,'YYYY-MM-DD') AS entry_date,${glucose.map(k=>'d.'+k).join(',')},COALESCE((SELECT SUM(f.carbs_g) FROM meal_food f WHERE f.daily_log_id=d.id),0)::float AS total_carbs,COALESCE((SELECT SUM(i.dose_units) FROM insulin_record i WHERE i.daily_log_id=d.id),0)::float AS total_insulin_units FROM daily_log d ORDER BY d.entry_date DESC LIMIT 365`);res.json(rows);}catch(e){console.error(e);res.status(503).json({error:'Unable to load logs; verify database schema.'});}
 });
